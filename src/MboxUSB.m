@@ -44,21 +44,38 @@ static io_service_t copy_device(uint16_t product) {
     return IOServiceGetMatchingService(kIOMainPortDefault, match);
 }
 
+/* On Sonoma, IOServiceGetMatchingService does not honor property matches against
+   IOUSBHostInterface, even with the vendor, product and interface number that
+   ioreg shows on the nub. Matching the parent device and walking its children works. */
 static io_service_t copy_audio_interface(void) {
-    CFMutableDictionaryRef match = [IOUSBHostInterface createMatchingDictionaryWithVendorID:@(kMboxVendorID)
-                                                                                   productID:@(kMboxProductID)
-                                                                                   bcdDevice:nil
-                                                                             interfaceNumber:@(kMboxInterfaceNumber)
-                                                                          configurationValue:nil
-                                                                              interfaceClass:nil
-                                                                           interfaceSubclass:nil
-                                                                           interfaceProtocol:nil
-                                                                                       speed:nil
-                                                                              productIDArray:nil];
-    if (match == NULL) {
+    io_service_t device = copy_device(kMboxProductID);
+    if (device == IO_OBJECT_NULL) {
         return IO_OBJECT_NULL;
     }
-    return IOServiceGetMatchingService(kIOMainPortDefault, match);
+    io_iterator_t children = IO_OBJECT_NULL;
+    kern_return_t result = IORegistryEntryGetChildIterator(device, kIOServicePlane, &children);
+    IOObjectRelease(device);
+    if (result != KERN_SUCCESS || children == IO_OBJECT_NULL) {
+        return IO_OBJECT_NULL;
+    }
+    io_service_t child = IO_OBJECT_NULL;
+    io_service_t found = IO_OBJECT_NULL;
+    while ((child = IOIteratorNext(children)) != IO_OBJECT_NULL) {
+        int interfaceNumber = -1;
+        CFTypeRef property = IORegistryEntryCreateCFProperty(child, CFSTR("bInterfaceNumber"), kCFAllocatorDefault, 0);
+        if (property != NULL) {
+            CFNumberGetValue(property, kCFNumberIntType, &interfaceNumber);
+            CFRelease(property);
+        }
+        if (found == IO_OBJECT_NULL && interfaceNumber == (int)kMboxInterfaceNumber &&
+            IOObjectConformsTo(child, "IOUSBHostInterface")) {
+            found = child;
+        } else {
+            IOObjectRelease(child);
+        }
+    }
+    IOObjectRelease(children);
+    return found;
 }
 
 int MboxEngineScan(uint16_t *productOut) {
