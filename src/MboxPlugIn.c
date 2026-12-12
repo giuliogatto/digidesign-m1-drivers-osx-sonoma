@@ -9,6 +9,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,7 +20,8 @@ enum {
     kObjectID_StreamInput = 3,
     kObjectID_StreamOutput = 4,
     kObjectID_Clock = 5,
-    kObjectID_InputSource = 6
+    kObjectID_InputSource = 6,
+    kObjectID_Box = 7
 };
 
 enum {
@@ -368,6 +370,10 @@ static Boolean plugin_has(const AudioObjectPropertyAddress *address) {
         case kAudioObjectPropertyName:
         case kAudioPlugInPropertyDeviceList:
         case kAudioPlugInPropertyTranslateUIDToDevice:
+        case kAudioPlugInPropertyBoxList:
+        case kAudioPlugInPropertyTranslateUIDToBox:
+        case kAudioPlugInPropertyClockDeviceList:
+        case kAudioPlugInPropertyTranslateUIDToClockDevice:
         case kAudioPlugInPropertyBundleID:
         case kAudioObjectPropertyOwnedObjects:
             return true;
@@ -402,8 +408,13 @@ static Boolean device_has(const AudioObjectPropertyAddress *address) {
         case kAudioDevicePropertyNominalSampleRate:
         case kAudioDevicePropertyAvailableNominalSampleRates:
         case kAudioDevicePropertyIsHidden:
+            return true;
         case kAudioDevicePropertyPreferredChannelsForStereo:
+        case kAudioDevicePropertyPreferredChannelLayout:
+            return address->mScope == kAudioObjectPropertyScopeInput ||
+                   address->mScope == kAudioObjectPropertyScopeOutput;
         case kAudioDevicePropertyZeroTimeStampPeriod:
+        case kAudioDevicePropertyStreamConfiguration:
         case kAudioDevicePropertyBufferFrameSize:
         case kAudioDevicePropertyBufferFrameSizeRange:
             return true;
@@ -425,6 +436,33 @@ static Boolean stream_has(const AudioObjectPropertyAddress *address) {
         case kAudioStreamPropertyLatency:
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
+        case kAudioStreamPropertyAvailableVirtualFormats:
+        case kAudioStreamPropertyAvailablePhysicalFormats:
+        case kAudioObjectPropertyOwnedObjects:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static Boolean box_has(const AudioObjectPropertyAddress *address) {
+    switch (address->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+        case kAudioObjectPropertyClass:
+        case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyName:
+        case kAudioObjectPropertyManufacturer:
+        case kAudioObjectPropertyModelName:
+        case kAudioBoxPropertyBoxUID:
+        case kAudioBoxPropertyTransportType:
+        case kAudioBoxPropertyHasAudio:
+        case kAudioBoxPropertyHasVideo:
+        case kAudioBoxPropertyHasMIDI:
+        case kAudioBoxPropertyIsProtected:
+        case kAudioBoxPropertyAcquired:
+        case kAudioBoxPropertyAcquisitionFailed:
+        case kAudioBoxPropertyDeviceList:
+        case kAudioBoxPropertyClockDeviceList:
             return true;
         default:
             return false;
@@ -464,6 +502,9 @@ static Boolean Mbox_HasProperty(AudioServerPlugInDriverRef driver, AudioObjectID
     }
     if (objectID == kObjectID_Clock || objectID == kObjectID_InputSource) {
         return control_has(address);
+    }
+    if (objectID == kObjectID_Box) {
+        return box_has(address);
     }
     return false;
 }
@@ -505,6 +546,9 @@ static UInt32 owned_collect(AudioObjectID objectID, AudioObjectPropertyScope sco
     AudioObjectID found[8];
     UInt32 foundCount = 0;
     if (objectID == kObjectID_Plugin) {
+        if (class_requested(kAudioBoxClassID, kAudioBoxClassID, list, count)) {
+            found[foundCount++] = kObjectID_Box;
+        }
         if (gPresent && class_requested(kAudioDeviceClassID, kAudioDeviceClassID, list, count)) {
             found[foundCount++] = kObjectID_Device;
         }
@@ -537,6 +581,7 @@ static OSStatus plugin_get(const AudioObjectPropertyAddress *address, UInt32 qua
                            UInt32 inSize, UInt32 *outSize, void *out) {
     switch (address->mSelector) {
         case kAudioObjectPropertyBaseClass:
+            return write_u32(kAudioObjectClassID, inSize, outSize, out);
         case kAudioObjectPropertyClass:
             return write_u32(kAudioPlugInClassID, inSize, outSize, out);
         case kAudioObjectPropertyOwner:
@@ -563,6 +608,25 @@ static OSStatus plugin_get(const AudioObjectPropertyAddress *address, UInt32 qua
             }
             return write_u32(device, inSize, outSize, out);
         }
+        case kAudioPlugInPropertyBoxList: {
+            AudioObjectID box = kObjectID_Box;
+            return write_bytes(&box, sizeof box, inSize, outSize, out);
+        }
+        case kAudioPlugInPropertyTranslateUIDToBox: {
+            AudioObjectID box = kAudioObjectUnknown;
+            if (qualifier != NULL && qualifierSize >= sizeof(CFStringRef)) {
+                CFStringRef uid = *(CFStringRef *)qualifier;
+                if (uid != NULL && CFGetTypeID(uid) == CFStringGetTypeID() &&
+                    CFStringCompare(uid, CFSTR("com.globalbit.mbox1.box"), 0) == kCFCompareEqualTo) {
+                    box = kObjectID_Box;
+                }
+            }
+            return write_u32(box, inSize, outSize, out);
+        }
+        case kAudioPlugInPropertyClockDeviceList:
+            return write_bytes(NULL, 0, inSize, outSize, out);
+        case kAudioPlugInPropertyTranslateUIDToClockDevice:
+            return write_u32(kAudioObjectUnknown, inSize, outSize, out);
         case kAudioObjectPropertyOwnedObjects: {
             const AudioClassID *list = (const AudioClassID *)qualifier;
             UInt32 count = qualifierSize / (UInt32)sizeof(AudioClassID);
@@ -580,6 +644,7 @@ static OSStatus device_get(const AudioObjectPropertyAddress *address, UInt32 qua
     (void)qualifierSize;
     switch (address->mSelector) {
         case kAudioObjectPropertyBaseClass:
+            return write_u32(kAudioObjectClassID, inSize, outSize, out);
         case kAudioObjectPropertyClass:
             return write_u32(kAudioDeviceClassID, inSize, outSize, out);
         case kAudioObjectPropertyOwner:
@@ -639,6 +704,13 @@ static OSStatus device_get(const AudioObjectPropertyAddress *address, UInt32 qua
             UInt32 channels[2] = {1u, 2u};
             return write_bytes(channels, sizeof channels, inSize, outSize, out);
         }
+        case kAudioDevicePropertyPreferredChannelLayout: {
+            AudioChannelLayout layout;
+            UInt32 layoutSize = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+            memset(&layout, 0, sizeof layout);
+            layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+            return write_bytes(&layout, layoutSize, inSize, outSize, out);
+        }
         case kAudioDevicePropertyStreams: {
             AudioObjectID ids[2];
             UInt32 count = 0;
@@ -651,6 +723,13 @@ static OSStatus device_get(const AudioObjectPropertyAddress *address, UInt32 qua
                 ids[count++] = kObjectID_StreamInput;
             }
             return write_bytes(ids, count * sizeof(AudioObjectID), inSize, outSize, out);
+        }
+        case kAudioDevicePropertyStreamConfiguration: {
+            AudioBufferList buffers;
+            memset(&buffers, 0, sizeof buffers);
+            buffers.mNumberBuffers = 1;
+            buffers.mBuffers[0].mNumberChannels = kMboxChannels;
+            return write_bytes(&buffers, sizeof buffers, inSize, outSize, out);
         }
         case kAudioObjectPropertyOwnedObjects:
         case kAudioObjectPropertyControlList: {
@@ -674,6 +753,7 @@ static OSStatus stream_get(AudioObjectID objectID, const AudioObjectPropertyAddr
     int input = objectID == kObjectID_StreamInput;
     switch (address->mSelector) {
         case kAudioObjectPropertyBaseClass:
+            return write_u32(kAudioObjectClassID, inSize, outSize, out);
         case kAudioObjectPropertyClass:
             return write_u32(kAudioStreamClassID, inSize, outSize, out);
         case kAudioObjectPropertyOwner:
@@ -696,6 +776,21 @@ static OSStatus stream_get(AudioObjectID objectID, const AudioObjectPropertyAddr
             stream_format(&format);
             return write_bytes(&format, sizeof format, inSize, outSize, out);
         }
+        case kAudioStreamPropertyAvailableVirtualFormats:
+        case kAudioStreamPropertyAvailablePhysicalFormats: {
+            AudioStreamRangedDescription ranges[2];
+            UInt32 rates[2] = {kMboxRate44100, kMboxRate48000};
+            memset(ranges, 0, sizeof ranges);
+            for (int i = 0; i < 2; i++) {
+                stream_format(&ranges[i].mFormat);
+                ranges[i].mFormat.mSampleRate = rates[i];
+                ranges[i].mSampleRateRange.mMinimum = rates[i];
+                ranges[i].mSampleRateRange.mMaximum = rates[i];
+            }
+            return write_bytes(ranges, sizeof ranges, inSize, outSize, out);
+        }
+        case kAudioObjectPropertyOwnedObjects:
+            return write_bytes(NULL, 0, inSize, outSize, out);
         default:
             return kAudioHardwareUnknownPropertyError;
     }
@@ -706,6 +801,44 @@ static CFStringRef item_name(AudioObjectID objectID, UInt32 item) {
         return item == kMboxItemSPDIF ? CFSTR("S/PDIF") : CFSTR("Interno");
     }
     return item == kMboxItemSPDIF ? CFSTR("S/PDIF") : CFSTR("Analogico");
+}
+
+static OSStatus box_get(const AudioObjectPropertyAddress *address, UInt32 inSize, UInt32 *outSize, void *out) {
+    switch (address->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+            return write_u32(kAudioObjectClassID, inSize, outSize, out);
+        case kAudioObjectPropertyClass:
+            return write_u32(kAudioBoxClassID, inSize, outSize, out);
+        case kAudioObjectPropertyOwner:
+            return write_u32(kObjectID_Plugin, inSize, outSize, out);
+        case kAudioObjectPropertyName:
+        case kAudioObjectPropertyModelName:
+            return write_string(CFSTR("Digidesign Mbox"), inSize, outSize, out);
+        case kAudioObjectPropertyManufacturer:
+            return write_string(CFSTR("Digidesign"), inSize, outSize, out);
+        case kAudioBoxPropertyBoxUID:
+            return write_string(CFSTR("com.globalbit.mbox1.box"), inSize, outSize, out);
+        case kAudioBoxPropertyTransportType:
+            return write_u32(kAudioDeviceTransportTypeUSB, inSize, outSize, out);
+        case kAudioBoxPropertyHasAudio:
+            return write_u32(1u, inSize, outSize, out);
+        case kAudioBoxPropertyHasVideo:
+        case kAudioBoxPropertyHasMIDI:
+        case kAudioBoxPropertyIsProtected:
+        case kAudioBoxPropertyAcquisitionFailed:
+            return write_u32(0u, inSize, outSize, out);
+        case kAudioBoxPropertyAcquired:
+            return write_u32(gPresent ? 1u : 0u, inSize, outSize, out);
+        case kAudioBoxPropertyDeviceList: {
+            AudioObjectID device = kObjectID_Device;
+            UInt32 count = gPresent ? 1u : 0u;
+            return write_bytes(gPresent ? &device : NULL, count * sizeof device, inSize, outSize, out);
+        }
+        case kAudioBoxPropertyClockDeviceList:
+            return write_bytes(NULL, 0, inSize, outSize, out);
+        default:
+            return kAudioHardwareUnknownPropertyError;
+    }
 }
 
 static OSStatus control_get(AudioObjectID objectID, const AudioObjectPropertyAddress *address, UInt32 qualifierSize,
@@ -766,6 +899,13 @@ static OSStatus Mbox_GetPropertyDataSize(AudioServerPlugInDriverRef driver, Audi
     (void)driver;
     (void)client;
     if (!Mbox_HasProperty(driver, objectID, client, address)) {
+        static atomic_int missing = 0;
+        if (atomic_fetch_add(&missing, 1) < 16) {
+            UInt32 selector = address->mSelector;
+            mbox_log("manca obj %u %c%c%c%c scope %u",
+                     objectID, (int)((selector >> 24) & 0xff), (int)((selector >> 16) & 0xff),
+                     (int)((selector >> 8) & 0xff), (int)(selector & 0xff), address->mScope);
+        }
         return kAudioHardwareUnknownPropertyError;
     }
     return Mbox_GetPropertyData(driver, objectID, client, address, qualifierSize, qualifier, 0, outSize, NULL);
@@ -776,19 +916,26 @@ static OSStatus Mbox_GetPropertyData(AudioServerPlugInDriverRef driver, AudioObj
                                      const void *qualifier, UInt32 inSize, UInt32 *outSize, void *out) {
     (void)driver;
     (void)client;
+    OSStatus status = kAudioHardwareBadObjectError;
     if (objectID == kObjectID_Plugin) {
-        return plugin_get(address, qualifierSize, qualifier, inSize, outSize, out);
+        status = plugin_get(address, qualifierSize, qualifier, inSize, outSize, out);
+    } else if (objectID == kObjectID_Device) {
+        status = device_get(address, qualifierSize, qualifier, inSize, outSize, out);
+    } else if (objectID == kObjectID_StreamInput || objectID == kObjectID_StreamOutput) {
+        status = stream_get(objectID, address, inSize, outSize, out);
+    } else if (objectID == kObjectID_Clock || objectID == kObjectID_InputSource) {
+        status = control_get(objectID, address, qualifierSize, qualifier, inSize, outSize, out);
+    } else if (objectID == kObjectID_Box) {
+        status = box_get(address, inSize, outSize, out);
     }
-    if (objectID == kObjectID_Device) {
-        return device_get(address, qualifierSize, qualifier, inSize, outSize, out);
+    if (status != kAudioHardwareNoError && status != kAudioHardwareUnknownPropertyError) {
+        UInt32 selector = address->mSelector;
+        mbox_log("property %c%c%c%c oggetto %u scope %u -> %d",
+                 (int)((selector >> 24) & 0xff), (int)((selector >> 16) & 0xff),
+                 (int)((selector >> 8) & 0xff), (int)(selector & 0xff),
+                 objectID, address->mScope, (int)status);
     }
-    if (objectID == kObjectID_StreamInput || objectID == kObjectID_StreamOutput) {
-        return stream_get(objectID, address, inSize, outSize, out);
-    }
-    if (objectID == kObjectID_Clock || objectID == kObjectID_InputSource) {
-        return control_get(objectID, address, qualifierSize, qualifier, inSize, outSize, out);
-    }
-    return kAudioHardwareBadObjectError;
+    return status;
 }
 
 static OSStatus request_change(UInt64 action) {
